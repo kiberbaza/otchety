@@ -54,6 +54,10 @@ const MIME = {
 const ALLOWED_STATIC = new Set([
   'index.html',
   'styles.css',
+  'studio.css',
+  'assets/notes.svg',
+  'assets/eco-doctor.png',
+  'assets/eco-kb.png',
   'config.js',
   'app.js',
   'js/data.js',
