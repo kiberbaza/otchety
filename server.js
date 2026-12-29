@@ -61,6 +61,7 @@ const ALLOWED_STATIC = new Set([
   'config.js',
   'app.js',
   'js/data.js',
+  'js/draft.js',
   'assets/favicon.png',
   'assets/logo-dark.png',
   'assets/logo-light.png'

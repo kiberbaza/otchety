@@ -2,6 +2,7 @@
   'use strict';
 
   const D = window.KiberData;
+  const draft = window.ReportDraft;
   const METRIKA_ID = 115580233;
   const API_ENDPOINT =
     (window.KIBERBAZA_CONFIG && typeof window.KIBERBAZA_CONFIG.apiUrl === 'string' && window.KIBERBAZA_CONFIG.apiUrl.trim()) ||
@@ -192,6 +193,9 @@
 
     messageBubble: document.getElementById('messageBubble'),
     loadingState: document.getElementById('loadingState'),
+    instantDraft: document.getElementById('instantDraft'),
+    instantText: document.getElementById('instantText'),
+    takeDraftBtn: document.getElementById('takeDraftBtn'),
     reportOutput: document.getElementById('reportOutput'),
     manualEditBadge: document.getElementById('manualEditBadge'),
     chatTime: document.getElementById('chatTime'),
@@ -1388,7 +1392,7 @@
     els.batchSavedText.textContent = '';
   }
 
-  function setLoading(loading, captionText) {
+  function setLoading(loading, captionText, preview = '') {
     state.isGenerating = loading;
     els.versionsBtn.disabled = loading;
     updateVersionControls();
@@ -1401,13 +1405,16 @@
       : 'Собрать отчёт';
 
     const captionEl = els.loadingState.querySelector('.loading-caption');
-    if (captionEl) captionEl.textContent = captionText || 'Собираем живое сообщение...';
+    if (captionEl) captionEl.textContent = captionText || 'Готовим вариант с ИИ…';
 
+    els.instantText.textContent = preview;
+    els.instantDraft.hidden = !preview;
     els.loadingState.hidden = !loading;
     els.reportOutput.hidden = loading;
     els.messageBubble.setAttribute('aria-busy', String(loading));
     if (loading) els.selectionEditBar.hidden = true;
     updateOutputState();
+    if (preview) els.charCounter.textContent = preview.length + ' симв.';
   }
 
   /* -------------------- API Payload & Generation -------------------- */
@@ -1447,8 +1454,8 @@
       greeting: state.greeting,
       customGreeting: state.customGreeting,
       useStyleProfile: state.styleEnabled && Boolean(state.styleProfile),
-      styleProfile: state.styleProfile,
-      recentPatterns: D.extractRecentPatterns(loadTodayHistory().filter(item => (item.mode === 'group') === isGroup))
+      styleProfile: state.styleEnabled || state.tone === 'my_style' || extra?.editAction === 'keep_my_style'
+        ? state.styleProfile : null
     };
 
     if (action === 'regenerate' && currentText) {
@@ -1488,8 +1495,8 @@
     }
 
     if (payload.mode === 'group') {
-      if (payload.groupOccasion === 'custom' && !payload.module && !payload.detail && payload.groupTags.length === 0) {
-        showFormError('Выберите повод или напишите детали сообщения для общего чата.');
+      if (['custom', 'reminder', 'org'].includes(payload.groupOccasion) && !payload.detail && payload.groupTags.length === 0) {
+        showFormError('Напишите, что передать родителям. Для напоминания укажите событие и время.');
         els.detailInput.focus();
         return false;
       }
@@ -1564,6 +1571,18 @@
     revealPreview();
   }
 
+  function keepInstantDraft(text) {
+    if (!text) return;
+    cancelGeneration();
+    els.reportOutput.value = text;
+    state.hasManualEdits = false;
+    state.activeSelection = null;
+    pushVersion(text, 'Быстрый черновик', false);
+    els.chatTime.textContent = getCurrentTime();
+    updateOutputState();
+    saveDraftDebounced();
+  }
+
   function cancelGeneration() {
     if (!state.abortController) return;
     state.abortController.abort();
@@ -1572,10 +1591,14 @@
   }
 
   async function callGenerateApi(payload, signal) {
+    // Older cloud functions pad standard replies to a fixed minimum.
+    // Send the requested setting as well so updated servers can adapt to the facts.
+    const compact = ['generate', 'regenerate'].includes(payload.action) && payload.length === 'standard' && draft.sparse(payload);
+    const body = compact ? { ...payload, requestedLength: payload.length, length: 'short' } : payload;
     const response = await fetch(API_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(body),
       signal
     });
 
@@ -1602,6 +1625,14 @@
 
     const payload = buildPayload(action, extra);
     if (action === 'generate' && !validateForGenerate(payload)) return;
+    if (action === 'edit_selection' && extra.selected.length > 1000) {
+      showPreviewNotice('Выделите фрагмент до 1000 символов или выберите правку всего текста.', true);
+      return;
+    }
+    if (action === 'edit' && payload.draftText.length > 2400) {
+      showPreviewNotice('Текст длиннее 2400 символов. Выделите для правки отдельный фрагмент.', true);
+      return;
+    }
 
     clearTimeout(state.manualCheckpointTimer);
     // Protect manual edits before overwriting
@@ -1624,22 +1655,43 @@
         ? `${editLabelObj.label}...`
         : action === 'regenerate'
         ? 'Пересобираем свежий вариант...'
-        : 'Собираем живое сообщение...';
+        : 'Готовим вариант с ИИ…';
 
     const controller = new AbortController();
     state.abortController = controller;
-    setLoading(true, caption);
+    const preview = action === 'generate' ? D.sanitizeReportText(draft.compose(payload), payload.emojiMode) : '';
+    setLoading(true, caption, preview);
+    if (preview) {
+      els.loadingState.closest('.chat-canvas').scrollTop = 0;
+      revealPreview();
+    }
+    const longTask = payload.length === 'detailed' || action === 'edit';
+    const timer = setTimeout(() => controller.abort(new Error('timeout')), longTask ? 21000 : 16000);
 
     try {
       const data = await callGenerateApi(payload, controller.signal);
-      if (controller.signal.aborted) return;
-      const sanitized = D.sanitizeReportText(data.text, payload.emojiMode);
+      if (controller.signal.aborted) throw controller.signal.reason;
+      if (data.isFallback && (action === 'edit' || action === 'edit_selection')) {
+        showPreviewNotice('ИИ не ответил. Сохранили исходный текст, правку можно повторить.', true);
+        return;
+      }
+      let sanitized = D.sanitizeReportText(data.text, payload.emojiMode);
+      if (!data.isFallback && draft.suspect(sanitized, payload)) {
+        data.isFallback = true;
+        data.fallbackReason = 'quality';
+      }
+      if (data.isFallback) {
+        if (existingText || !preview) {
+          showPreviewNotice('Сохранили предыдущую версию. Попробуйте ещё раз или уточните наблюдения.', true);
+          return;
+        }
+        sanitized = preview;
+      }
 
       if (action === 'edit_selection' && extra) {
         const fullBefore = els.reportOutput.value;
-        const replaced =
-          fullBefore.slice(0, extra.start) + sanitized + fullBefore.slice(extra.end);
-        const finalText = D.sanitizeReportText(replaced, payload.emojiMode);
+        const finalText = fullBefore.slice(0, extra.start) + extra.selected.match(/^\s*/)[0] +
+          sanitized + extra.selected.match(/\s*$/)[0] + fullBefore.slice(extra.end);
         els.reportOutput.value = finalText;
         state.hasManualEdits = false;
         pushVersion(finalText, `Фрагмент: ${editLabelObj ? editLabelObj.short : 'Правка'}`, false);
@@ -1651,7 +1703,7 @@
             ? editLabelObj.short
             : action === 'regenerate'
             ? 'Пересобрано'
-            : 'Собрано ИИ';
+            : data.isFallback ? 'Быстрый черновик' : 'Собрано ИИ';
         if (state.versions.length === 0) {
           resetPreviewVersions(sanitized, verLabel);
         } else {
@@ -1689,22 +1741,9 @@
       }
 
       if (data.isFallback) {
-        const msg =
-          data.fallbackReason === 'no_keys'
-            ? 'Локальный черновик - сервер ИИ не настроен, можно поправить текст вручную.'
-            : 'Провайдеры ИИ временно не ответили - собран локальный черновик, можно повторить попытку или поправить вручную.';
-        showPreviewNotice(msg, false);
-      } else if (
-        action === 'generate' &&
-        payload.length === 'detailed' &&
-        sanitized.length < 700 &&
-        payload.detail.length < 40 &&
-        payload.positiveTags.length + payload.nuanceTags.length + payload.groupTags.length <= 2
-      ) {
-        showPreviewNotice(
-          'Подсказка: для более развёрнутого подробного сообщения добавьте в «Ваши наблюдения» пару живых деталей - что увлекает ребёнка, как он работает с задачами или общается с ребятами.',
-          false
-        );
+        showPreviewNotice(data.fallbackReason === 'quality'
+          ? 'В ответе ИИ могли появиться лишние детали. Оставили черновик по вашим записям.'
+          : 'ИИ недоступен. Проверьте быстрый черновик по вашим записям.', false);
       } else {
         showPreviewNotice('', false);
       }
@@ -1715,14 +1754,18 @@
       if (state.abortController !== controller) return;
       if (err && err.name === 'AbortError') {
         showToast('Генерация остановлена.');
+      } else if (preview && !existingText) {
+        keepInstantDraft(preview);
+        showPreviewNotice('Ответ ИИ не пришёл вовремя. Оставили черновик по вашим записям.', false);
       } else {
-        showPreviewNotice('Не удалось связаться с сервером генерации. Проверьте сеть и попробуйте ещё раз.', true);
+        showPreviewNotice('Нет ответа от ИИ. Текст сохранён, можно повторить попытку.', true);
       }
     } finally {
+      clearTimeout(timer);
       if (state.abortController === controller) {
         state.abortController = null;
         setLoading(false);
-        if (!controller.signal.aborted) revealPreview();
+        if (!controller.signal.aborted && !preview) revealPreview();
       }
     }
   }
@@ -2139,6 +2182,7 @@
 
     try {
       const response = await fetch(API_ENDPOINT, {
+        signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(21000) : undefined,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2177,6 +2221,7 @@
 
     try {
       const response = await fetch(API_ENDPOINT, {
+        signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(21000) : undefined,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2541,9 +2586,19 @@
       runGeneration('generate');
     });
 
-    els.stopGenerateBtn.addEventListener('click', () => {
-      if (state.abortController) state.abortController.abort();
+    els.takeDraftBtn.addEventListener('click', () => {
+      keepInstantDraft(els.instantText.textContent);
+      els.reportOutput.focus({ preventScroll: true });
     });
+    els.stopGenerateBtn.addEventListener('click', cancelGeneration);
+    els.form.addEventListener('input', () => {
+      if (state.isGenerating) cancelGeneration();
+    });
+    els.form.addEventListener('click', event => {
+      if (state.isGenerating && event.target.closest('.chip, .seg-btn, #resetTopicBtn, .obs-example-btn, .selected-pill-x')) {
+        cancelGeneration();
+      }
+    }, true);
 
     els.regenerateBtn.addEventListener('click', () => runGeneration('regenerate'));
 

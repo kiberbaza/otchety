@@ -16,7 +16,7 @@ const sberHttpsAgent = new https.Agent({
 let cachedToken = null;
 let cachedExpiresAt = 0;
 
-function httpsRequest(urlStr, options, bodyStr, timeoutMs) {
+function httpsRequest(urlStr, options, bodyStr, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(urlStr);
     const req = https.request(
@@ -27,6 +27,7 @@ function httpsRequest(urlStr, options, bodyStr, timeoutMs) {
         method: options.method || 'POST',
         headers: options.headers || {},
         agent: sberHttpsAgent,
+        signal,
         timeout: timeoutMs || 15000
       },
       (res) => {
@@ -50,7 +51,7 @@ function httpsRequest(urlStr, options, bodyStr, timeoutMs) {
   });
 }
 
-async function getAccessToken(authKey, scope, timeoutMs) {
+async function getAccessToken(authKey, scope, timeoutMs, signal) {
   const now = Date.now();
   if (cachedToken && cachedExpiresAt > now + 60000) {
     return cachedToken;
@@ -74,7 +75,8 @@ async function getAccessToken(authKey, scope, timeoutMs) {
       }
     },
     formBody,
-    Math.min(timeoutMs || 15000, 10000)
+    Math.min(timeoutMs || 15000, 10000),
+    signal
   );
 
   if (res.status < 200 || res.status >= 300) {
@@ -91,9 +93,9 @@ async function getAccessToken(authKey, scope, timeoutMs) {
   return cachedToken;
 }
 
-async function callGigaChat(provider, systemPrompt, userPrompt, sampling) {
+async function callGigaChat(provider, systemPrompt, userPrompt, sampling, signal) {
   const timeoutMs = provider.timeoutMs || 18000;
-  const token = await getAccessToken(provider.apiKey, provider.scope, timeoutMs);
+  const token = await getAccessToken(provider.apiKey, provider.scope, timeoutMs, signal);
 
   const payloadStr = JSON.stringify({
     model: provider.model,
@@ -124,14 +126,15 @@ async function callGigaChat(provider, systemPrompt, userPrompt, sampling) {
           }
         },
         payloadStr,
-        timeoutMs
+        timeoutMs,
+        signal
       );
 
       // Handle 401 token expiry or 429 single-stream contention with one polite retry
       if (res.status === 401) {
         cachedToken = null;
         cachedExpiresAt = 0;
-        const freshToken = await getAccessToken(provider.apiKey, provider.scope, timeoutMs);
+        const freshToken = await getAccessToken(provider.apiKey, provider.scope, timeoutMs, signal);
         res = await httpsRequest(
           endpoint,
           {
@@ -144,10 +147,11 @@ async function callGigaChat(provider, systemPrompt, userPrompt, sampling) {
             }
           },
           payloadStr,
-          timeoutMs
+          timeoutMs,
+          signal
         );
       } else if (res.status === 429) {
-        await new Promise((r) => setTimeout(r, 1200));
+        await require('node:timers/promises').setTimeout(1200, undefined, { signal });
         res = await httpsRequest(
           endpoint,
           {
@@ -160,7 +164,8 @@ async function callGigaChat(provider, systemPrompt, userPrompt, sampling) {
             }
           },
           payloadStr,
-          timeoutMs
+          timeoutMs,
+          signal
         );
       }
 
@@ -170,6 +175,7 @@ async function callGigaChat(provider, systemPrompt, userPrompt, sampling) {
       }
 
       const data = JSON.parse(res.text);
+      if (data.choices?.[0]?.finish_reason === 'length') throw new Error('Truncated response');
       const rawText =
         data &&
         data.choices &&
@@ -193,6 +199,7 @@ async function callGigaChat(provider, systemPrompt, userPrompt, sampling) {
 
       return { rawText: String(rawText), usage };
     } catch (err) {
+      if (signal?.aborted) throw err;
       lastErr = err;
     }
   }

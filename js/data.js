@@ -223,17 +223,15 @@
       cleaned = cleaned.slice(1, -1).trim();
     }
 
-    cleaned = cleaned.replace(/[\u2014\u2013\u2015]/g, '-');
     cleaned = cleaned.replace(/^#{1,6}\s+/gm, '');
-    cleaned = cleaned.replace(/\*\*/g, '');
-    cleaned = cleaned.replace(/__/g, '');
-    cleaned = cleaned.replace(/`/g, '');
-
-    if (emojiMode === 'none') {
-      cleaned = cleaned
-        .replace(/\p{Extended_Pictographic}/gu, '')
-        .replace(/[\uFE0F\u200D]/g, '');
-    }
+    cleaned = cleaned.split(/(https?:\/\/\S+)/gi).map((part, i) => {
+      if (i % 2) return part;
+      let plain = part.replace(/[\u2014\u2013\u2015]/g, '-').replace(/\*\*|__|\x60/g, '');
+      if (emojiMode === 'none') {
+        plain = plain.replace(/\p{Extended_Pictographic}/gu, '').replace(/[\uFE0F\u200D]/g, '');
+      }
+      return plain;
+    }).join('');
 
     cleaned = cleaned
       .split('\n')

@@ -9,6 +9,8 @@ const {
 const { buildFallbackReport, buildLocalStyleProfile } = require('./_lib/fallback.js');
 const { callGigaChat, CHAT_URL_PRIMARY } = require('./_lib/gigachat.js');
 
+const { sparse, reward, suspect } = require('../js/draft.js');
+
 const REQUEST_TIMEOUT_MS = 12000;
 
 function sanitizeReportText(text, emojiMode) {
@@ -27,17 +29,15 @@ function sanitizeReportText(text, emojiMode) {
     cleaned = cleaned.slice(1, -1).trim();
   }
 
-  cleaned = cleaned.replace(/[\u2014\u2013\u2015]/g, '-');
   cleaned = cleaned.replace(/^#{1,6}\s+/gm, '');
-  cleaned = cleaned.replace(/\*\*/g, '');
-  cleaned = cleaned.replace(/__/g, '');
-  cleaned = cleaned.replace(/`/g, '');
-
-  if (emojiMode === 'none') {
-    cleaned = cleaned
-      .replace(/\p{Extended_Pictographic}/gu, '')
-      .replace(/[\uFE0F\u200D]/g, '');
-  }
+  cleaned = cleaned.split(/(https?:\/\/\S+)/gi).map((part, i) => {
+    if (i % 2) return part;
+    let plain = part.replace(/[\u2014\u2013\u2015]/g, '-').replace(/\*\*|__|\x60/g, '');
+    if (emojiMode === 'none') {
+      plain = plain.replace(/\p{Extended_Pictographic}/gu, '').replace(/[\uFE0F\u200D]/g, '');
+    }
+    return plain;
+  }).join('');
 
   cleaned = cleaned
     .split('\n')
@@ -132,7 +132,8 @@ function normalizePayload(body) {
   const mode = ['lesson', 'module', 'student', 'group'].includes(src.mode) ? src.mode : 'lesson';
   const gender = src.gender === 'female' ? 'female' : 'male';
   const tutorGender = ['male', 'female', 'neutral'].includes(src.tutorGender) ? src.tutorGender : 'neutral';
-  const length = ['short', 'standard', 'detailed'].includes(src.length) ? src.length : 'standard';
+  const requested = src.requestedLength || src.length;
+  const length = ['short', 'standard', 'detailed'].includes(requested) ? requested : 'standard';
   const tone = ['restrained', 'natural', 'warm', 'my_style'].includes(src.tone) ? src.tone : 'natural';
 
   let emojiMode = src.emojiMode;
@@ -166,7 +167,7 @@ function normalizePayload(body) {
     action,
     editAction,
     mode,
-    studentName: extractFirstNameOnly(src.studentName),
+    studentName: mode === 'group' ? '' : extractFirstNameOnly(src.studentName),
     gender,
     tutorGender,
     module: cleanString(src.module, 120),
@@ -177,7 +178,7 @@ function normalizePayload(body) {
     positiveTags: cleanStringArray(src.positiveTags, 18, 120),
     nuanceTags: cleanStringArray(src.nuanceTags, 14, 120),
     groupTags: cleanStringArray(src.groupTags, 12, 120),
-    kiberons: cleanString(String(src.kiberons ?? ''), 12).replace(/[^\d]/g, ''),
+    kiberons: mode === 'group' || mode === 'student' ? '' : cleanString(String(src.kiberons ?? ''), 12).replace(/[^\d]/g, ''),
     projectLink: cleanString(src.projectLink, 300),
     detail: cleanString(src.detail, 1800),
     draftText: cleanString(src.draftText, 2400),
@@ -192,14 +193,13 @@ function normalizePayload(body) {
     customGreeting: cleanString(src.customGreeting, 80),
     useStyleProfile: Boolean(src.useStyleProfile),
     styleProfile: normalizeStyleProfile(src.styleProfile),
-    recentPatterns: cleanStringArray(src.recentPatterns, 12, 120),
     styleSamples: cleanString(stripSensitivePII(src.styleSamples), 9000)
   };
 }
 
 function getSamplingConfig(input) {
   const tokensByLength =
-    input.length === 'detailed' ? 1200 : input.length === 'short' ? 450 : 750;
+    input.length === 'detailed' ? 1100 : input.length === 'short' || sparse(input) ? 360 : 680;
 
   if (input.action === 'analyze_style') {
     return { temperature: 0.35, topP: 0.9, maxTokens: 900 };
@@ -217,9 +217,9 @@ function getSamplingConfig(input) {
     return { temperature: 0.65, topP: 0.9, maxTokens: 1200 };
   }
   if (input.action === 'regenerate' || (input.action === 'edit' && input.editAction === 'rephrase')) {
-    return { temperature: 0.72, topP: 0.9, maxTokens: tokensByLength };
+    return { temperature: 0.62, topP: 0.9, maxTokens: tokensByLength };
   }
-  const baseTemp = input.tone === 'restrained' ? 0.48 : input.tone === 'warm' ? 0.65 : 0.58;
+  const baseTemp = input.tone === 'restrained' ? 0.32 : input.tone === 'warm' ? 0.52 : 0.45;
   return { temperature: baseTemp, topP: 0.9, maxTokens: tokensByLength };
 }
 
@@ -235,10 +235,9 @@ function buildProviderChain() {
       url: 'https://foundation-models.api.cloud.ru/v1/chat/completions',
       model: cloudRuModel,
       apiKey: cloudRuKey,
-      timeoutMs: 28000,
-      hedgeDelayMs: 6500,
-      hedgeTimeoutMs: 22000,
-      minMaxTokens: 2200,
+      timeoutMs: 18000,
+      // Allow room for internal tokens, never start a second paid copy.
+      minMaxTokens: 900,
       extraBody: {
         chat_template_kwargs: {
           reasoning: false
@@ -437,24 +436,18 @@ function extractGeminiUsage(data) {
   };
 }
 
-async function callSingleProviderAttempt(provider, systemPrompt, userPrompt, sampling, externalSignal, timeoutOverrideMs) {
-  if (provider.type === 'gigachat') {
-    return callGigaChat(provider, systemPrompt, userPrompt, sampling);
-  }
-
+async function callProvider(provider, systemPrompt, userPrompt, sampling, deadline, hasAlternative) {
+  // A single deadline covers the entire chain, including OAuth, body reads and retries.
+  const remaining = deadline - Date.now();
+  if (remaining < 700) throw new Error('Generation deadline reached');
+  const reserve = hasAlternative && remaining > 6500 ? 4100 : 0;
+  const timeoutMs = Math.min(provider.timeoutMs || REQUEST_TIMEOUT_MS, remaining - reserve);
   const controller = new AbortController();
-  const timeoutMs = timeoutOverrideMs || provider.timeoutMs || REQUEST_TIMEOUT_MS;
-  const timer = setTimeout(() => controller.abort(new Error('The operation was aborted due to timeout')), timeoutMs);
-  const onExternalAbort = () => controller.abort(new Error('Aborted by faster hedged attempt'));
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      clearTimeout(timer);
-      throw new Error('Aborted before start');
-    }
-    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-  }
-
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    if (provider.type === 'gigachat') {
+      return await callGigaChat(provider, systemPrompt, userPrompt, sampling, controller.signal);
+    }
     if (provider.type === 'gemini') {
       const response = await fetch(provider.url, {
         method: 'POST',
@@ -475,7 +468,7 @@ async function callSingleProviderAttempt(provider, systemPrompt, userPrompt, sam
           generationConfig: {
             temperature: sampling.temperature,
             topP: sampling.topP,
-            maxOutputTokens: Math.max(1000, sampling.maxTokens),
+            maxOutputTokens: sampling.maxTokens,
             thinkingConfig: {
               thinkingLevel: 'minimal'
             }
@@ -489,6 +482,7 @@ async function callSingleProviderAttempt(provider, systemPrompt, userPrompt, sam
       }
 
       const data = await response.json();
+      if (data.candidates?.[0]?.finishReason === 'MAX_TOKENS') throw new Error('Truncated response');
       const rawText = extractGeminiContent(data);
       if (!rawText || !rawText.trim()) {
         throw new Error(`Provider ${provider.id} returned empty text`);
@@ -528,13 +522,11 @@ async function callSingleProviderAttempt(provider, systemPrompt, userPrompt, sam
     });
 
     if (!response.ok) {
-      const errSnippet = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
-      throw new Error(
-        `Provider ${provider.id} returned ${response.status}${errSnippet ? `: ${errSnippet.slice(0, 140)}` : ''}`
-      );
+      throw new Error('Provider HTTP ' + response.status);
     }
 
     const data = await response.json();
+    if (data.choices?.[0]?.finish_reason === 'length') throw new Error('Truncated response');
     const rawText = extractOpenAIContent(data);
     if (!rawText || !rawText.trim()) {
       const finishReason =
@@ -546,85 +538,17 @@ async function callSingleProviderAttempt(provider, systemPrompt, userPrompt, sam
     return { rawText, usage: extractOpenAIUsage(data) };
   } finally {
     clearTimeout(timer);
-    if (externalSignal) {
-      externalSignal.removeEventListener('abort', onExternalAbort);
-    }
   }
 }
 
-async function callProvider(provider, systemPrompt, userPrompt, sampling) {
-  if (provider.retryDelayMs) {
-    await new Promise((resolve) => setTimeout(resolve, provider.retryDelayMs));
-  }
-
-  if (!provider.hedgeDelayMs) {
-    return callSingleProviderAttempt(provider, systemPrompt, userPrompt, sampling, null, provider.timeoutMs);
-  }
-
-  // Hedged request: start second parallel attempt if first is slow or fails fast, take first winner
-  return new Promise((resolve, reject) => {
-    const c1 = new AbortController();
-    const c2 = new AbortController();
-    let settled = false;
-    let secondStarted = false;
-    let failures = 0;
-    let lastErr = null;
-    let hedgeTimer = null;
-
-    const cleanup = () => {
-      if (hedgeTimer) {
-        clearTimeout(hedgeTimer);
-        hedgeTimer = null;
-      }
-    };
-
-    const onSuccess = (res, loserController) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      try {
-        loserController.abort();
-      } catch (_) {}
-      resolve(res);
-    };
-
-    const onFailure = (err) => {
-      if (settled) return;
-      lastErr = err;
-      failures += 1;
-      if (!secondStarted) {
-        cleanup();
-        startSecond();
-        return;
-      }
-      if (failures >= 2) {
-        settled = true;
-        cleanup();
-        reject(lastErr || new Error(`Provider ${provider.id} failed`));
-      }
-    };
-
-    const startSecond = () => {
-      if (settled || secondStarted) return;
-      secondStarted = true;
-      callSingleProviderAttempt(
-        provider,
-        systemPrompt,
-        userPrompt,
-        sampling,
-        c2.signal,
-        provider.hedgeTimeoutMs || provider.timeoutMs
-      )
-        .then((res) => onSuccess(res, c1))
-        .catch(onFailure);
-    };
-
-    hedgeTimer = setTimeout(startSecond, provider.hedgeDelayMs);
-
-    callSingleProviderAttempt(provider, systemPrompt, userPrompt, sampling, c1.signal, provider.timeoutMs)
-      .then((res) => onSuccess(res, c2))
-      .catch(onFailure);
-  });
+// The model need not reproduce a URL or inflect a currency count from memory.
+function finalizeReport(rawText, input) {
+  let text = sanitizeReportText(rawText, input.emojiMode);
+  if (suspect(text, input)) return '';
+  if (input.action === 'edit' || input.action === 'edit_selection') return text;
+  if (input.kiberons && !/киберон/i.test(text)) text += '\n\n' + reward(input.kiberons);
+  if (input.projectLink && !text.includes(input.projectLink)) text += '\n\n' + input.projectLink;
+  return text;
 }
 
 function parseStyleProfileJson(rawText) {
@@ -686,6 +610,8 @@ async function handler(req, res) {
   const input = normalizePayload(body);
   const providers = buildProviderChain();
   const sampling = getSamplingConfig(input);
+  const longTask = input.action === 'analyze_style' || input.length === 'detailed' || input.action === 'edit';
+  const deadline = startedAt + (longTask ? 18500 : 13500);
 
   if (input.action === 'analyze_style') {
     if (!input.styleSamples) {
@@ -706,8 +632,9 @@ async function handler(req, res) {
 
     const userPrompt = buildStyleAnalysisUserPrompt(input.styleSamples);
     for (const provider of providers) {
+      if (deadline - Date.now() < 700) break;
       try {
-        const result = await callProvider(provider, STYLE_ANALYSIS_SYSTEM_PROMPT, userPrompt, sampling);
+        const result = await callProvider(provider, STYLE_ANALYSIS_SYSTEM_PROMPT, userPrompt, sampling, deadline, provider !== providers.at(-1));
         const profile = parseStyleProfileJson(result.rawText);
         if (!profile) continue;
         res.status(200).json({
@@ -719,7 +646,7 @@ async function handler(req, res) {
         });
         return;
       } catch (err) {
-        console.warn(`[generate:style] provider ${provider.id} failed:`, err && err.message ? err.message : 'error');
+        console.warn(`[generate:style] provider ${provider.id} failed:`, err?.name || 'error');
       }
     }
 
@@ -748,10 +675,18 @@ async function handler(req, res) {
   const userPrompt = buildUserPrompt(input);
 
   for (const provider of providers) {
+    if (deadline - Date.now() < 700) break;
     try {
-      const result = await callProvider(provider, systemPrompt, userPrompt, sampling);
-      const cleanText = sanitizeReportText(result.rawText, input.emojiMode);
-      if (!cleanText) continue;
+      const result = await callProvider(provider, systemPrompt, userPrompt, sampling, deadline, provider !== providers.at(-1));
+      const cleanText = finalizeReport(result.rawText, input);
+      if (!cleanText) {
+        res.status(200).json({
+          text: buildFallbackReport(input, sanitizeReportText),
+          provider: 'local-fallback', isFallback: true, fallbackReason: 'quality',
+          latencyMs: Date.now() - startedAt
+        });
+        return;
+      }
 
       res.status(200).json({
         text: cleanText,
@@ -762,7 +697,7 @@ async function handler(req, res) {
       });
       return;
     } catch (err) {
-      console.warn(`[generate] provider ${provider.id} failed:`, err && err.message ? err.message : 'error');
+      console.warn(`[generate] provider ${provider.id} failed:`, err?.name || 'error');
     }
   }
 

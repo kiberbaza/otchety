@@ -22,7 +22,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Onest:wght@400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
   <link rel="stylesheet" href="styles.css">
-  <link rel="stylesheet" href="studio.css">
+  <link rel="stylesheet" href="studio.css?v=4">
   <!-- Yandex.Metrika counter -->
   <script type="text/javascript">
     (function(m,e,t,r,i,k,a){
@@ -649,10 +649,15 @@
           </div>
           <div id="messageBubble" class="message-bubble is-empty">
             <div id="loadingState" class="loading-state" hidden aria-live="polite">
+              <div id="instantDraft" hidden>
+                <div class="draft-caption">Быстрый черновик</div>
+                <div id="instantText"></div>
+                <button type="button" class="secondary-btn" id="takeDraftBtn">Оставить этот текст</button>
+              </div>
               <div class="loading-line loading-line-1"></div>
               <div class="loading-line loading-line-2"></div>
               <div class="loading-line loading-line-3"></div>
-              <span class="loading-caption">Собираем живое сообщение...</span>
+              <span class="loading-caption">Готовим вариант с ИИ…</span>
             </div>
 
             <textarea
@@ -969,7 +974,8 @@
   </div>
 
   <script src="config.js" defer></script>
-  <script src="js/data.js" defer></script>
-  <script src="app.js?v=2" defer></script>
+  <script src="js/data.js?v=4" defer></script>
+  <script src="js/draft.js?v=4" defer></script>
+  <script src="app.js?v=4" defer></script>
 </body>
 </html>
