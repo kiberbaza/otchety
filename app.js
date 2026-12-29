@@ -381,6 +381,10 @@
 
   function applyTheme(theme) {
     els.html.setAttribute('data-theme', theme);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', theme === 'dark' ? '#111315' : '#F6F5F0');
+    }
     try {
       localStorage.setItem(STORAGE_KEYS.theme, theme);
     } catch (_) {
@@ -1009,8 +1013,11 @@
     state.lessonNuanceTags.clear();
     state.studentPositiveTags.clear();
     state.studentNuanceTags.clear();
+    state.groupTags.clear();
+    els.draftRestoredBar.hidden = true;
     renderSimpleChips(els.lessonPositiveChips, D.LESSON_POSITIVE_TAGS, state.lessonPositiveTags, false, updateLessonTagsUI);
     renderSimpleChips(els.lessonNuanceChips, D.LESSON_NUANCE_TAGS, state.lessonNuanceTags, true, updateLessonTagsUI);
+    renderSimpleChips(els.groupChips, D.GROUP_TAGS, state.groupTags, false, () => {});
     updateLessonTagsUI();
     renderStudentCategories();
   }
@@ -1222,7 +1229,13 @@
       btn.type = 'button';
       btn.className = 'menu-item-btn';
       const activeMark = idx === state.versionIndex ? ' · текущая' : '';
-      btn.innerHTML = `<span>${v.label}${activeMark}</span><span class="menu-item-meta">v${idx + 1} ${v.time}</span>`;
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = `${v.label}${activeMark}`;
+      const metaSpan = document.createElement('span');
+      metaSpan.className = 'menu-item-meta';
+      metaSpan.textContent = `v${idx + 1} ${v.time}`;
+      btn.appendChild(labelSpan);
+      btn.appendChild(metaSpan);
       btn.addEventListener('click', () => {
         applyVersionIndex(idx);
         closeVersionsPopover();
@@ -1510,6 +1523,7 @@
     }
 
     persistLessonStorage();
+    els.draftRestoredBar.hidden = true;
     showPreviewNotice('', false);
     hideSimilarityNotice();
     hideBatchSavedBar();
@@ -1586,7 +1600,7 @@
       if (data.isFallback) {
         const msg =
           data.fallbackReason === 'no_keys'
-            ? 'Локальный черновик - добавьте API-ключи в переменные окружения Vercel для генерации через ИИ.'
+            ? 'Локальный черновик - сервер ИИ не настроен, можно поправить текст вручную.'
             : 'Провайдеры ИИ временно не ответили - собран локальный черновик, можно повторить попытку или поправить вручную.';
         showPreviewNotice(msg, false);
       } else if (
@@ -2044,7 +2058,7 @@
       renderStyleProfileForm();
 
       els.styleAnalyzeStatus.textContent = data.isFallback
-        ? 'Профиль собран локально (для более точного анализа добавьте API-ключи на Vercel). Исходные примеры очищены.'
+        ? 'Профиль собран локально (сервер ИИ временно недоступен). Исходные примеры очищены.'
         : 'Профиль стиля создан и включён. Исходные примеры очищены для приватности.';
       trackMetric('style_analyzed', { fallback: Boolean(data.isFallback) });
     } catch (_) {
@@ -2154,6 +2168,11 @@
     els.versionsBtn.setAttribute('aria-expanded', 'false');
   }
 
+  function syncModalBodyScroll() {
+    const anyOpen = !els.historyDrawer.hidden || !els.styleModal.hidden || !els.guideModal.hidden;
+    document.body.classList.toggle('modal-open', anyOpen);
+  }
+
   function openDrawer() {
     closeAllTooltips();
     closeEditMenu();
@@ -2164,14 +2183,18 @@
     els.drawerBackdrop.hidden = false;
     els.historyDrawer.hidden = false;
     els.historyOpenBtn.setAttribute('aria-expanded', 'true');
+    syncModalBodyScroll();
     els.historyCloseBtn.focus();
   }
 
-  function closeDrawer() {
+  function closeDrawer(restoreFocus) {
+    const wasOpen = !els.historyDrawer.hidden;
     els.drawerBackdrop.hidden = true;
     els.historyDrawer.hidden = true;
     els.historyOpenBtn.setAttribute('aria-expanded', 'false');
     resetClearShiftState();
+    syncModalBodyScroll();
+    if (wasOpen && restoreFocus) els.historyOpenBtn.focus();
   }
 
   function openStyleModal() {
@@ -2183,14 +2206,18 @@
     els.styleBackdrop.hidden = false;
     els.styleModal.hidden = false;
     els.styleOpenBtn.setAttribute('aria-expanded', 'true');
+    syncModalBodyScroll();
     els.styleCloseBtn.focus();
   }
 
-  function closeStyleModal() {
+  function closeStyleModal(restoreFocus) {
+    const wasOpen = !els.styleModal.hidden;
     els.styleBackdrop.hidden = true;
     els.styleModal.hidden = true;
     els.styleOpenBtn.setAttribute('aria-expanded', 'false');
     resetStyleDeleteState();
+    syncModalBodyScroll();
+    if (wasOpen && restoreFocus) els.styleOpenBtn.focus();
   }
 
   function openGuide() {
@@ -2202,13 +2229,17 @@
     els.guideBackdrop.hidden = false;
     els.guideModal.hidden = false;
     els.guideOpenBtn.setAttribute('aria-expanded', 'true');
+    syncModalBodyScroll();
     els.guideCloseBtn.focus();
   }
 
-  function closeGuide() {
+  function closeGuide(restoreFocus) {
+    const wasOpen = !els.guideModal.hidden;
     els.guideBackdrop.hidden = true;
     els.guideModal.hidden = true;
     els.guideOpenBtn.setAttribute('aria-expanded', 'false');
+    syncModalBodyScroll();
+    if (wasOpen && restoreFocus) els.guideOpenBtn.focus();
   }
 
   function resetClearShiftState() {
@@ -2602,12 +2633,26 @@
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
-        if (!els.styleModal.hidden) { closeStyleModal(); return; }
-        if (!els.guideModal.hidden) { closeGuide(); return; }
-        if (!els.historyDrawer.hidden) { closeDrawer(); return; }
+        if (!els.styleModal.hidden) { closeStyleModal(true); return; }
+        if (!els.guideModal.hidden) { closeGuide(true); return; }
+        if (!els.historyDrawer.hidden) { closeDrawer(true); return; }
         closeEditMenu();
         closeVersionsPopover();
         closeAllTooltips();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        const tag = (document.activeElement && document.activeElement.tagName) || '';
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+          if (e.shiftKey && state.versionIndex < state.versions.length - 1) {
+            e.preventDefault();
+            applyVersionIndex(state.versionIndex + 1);
+          } else if (!e.shiftKey && state.versionIndex > 0) {
+            e.preventDefault();
+            applyVersionIndex(state.versionIndex - 1);
+          }
+        }
         return;
       }
 

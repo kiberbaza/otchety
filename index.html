@@ -4,7 +4,20 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>КиберБАЗА / Отчёты</title>
+  <meta name="description" content="Генератор живых сообщений родителям для тьюторов KIBERone: отчёты по уроку, итоги модуля, отзывы о ребёнке и сборка пачки.">
+  <meta name="theme-color" content="#111315">
   <link rel="icon" type="image/png" href="assets/favicon.png">
+  <link rel="apple-touch-icon" href="assets/favicon.png">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('kiberbaza_reports_theme');
+        if (saved === 'light' || saved === 'dark') {
+          document.documentElement.setAttribute('data-theme', saved);
+        }
+      } catch (e) {}
+    })();
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Onest:wght@400;500;600&display=swap" rel="stylesheet">
@@ -38,10 +51,10 @@
       <div class="header-left">
         <a
           class="brand-logo-link"
-          href="https://guidekiberone.kaiten.site/"
+          href="https://kiberbaza.github.io/main/"
           target="_blank"
           rel="noopener noreferrer"
-          title="КиберБАЗА / Отчёты"
+          title="Перейти в базу знаний КиберБАЗА"
         >
           <img
             class="brand-logo brand-logo-light"
@@ -58,18 +71,38 @@
             height="72"
           >
         </a>
-        <a
-          class="back-link"
-          href="https://guidekiberone.kaiten.site/"
-          target="_blank"
-          rel="noopener noreferrer"
-          title="Вернуться в базу знаний КиберБАЗА"
-        >
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M15 18l-6-6 6-6"></path>
-          </svg>
-          <span>База знаний</span>
-        </a>
+        <nav class="eco-nav" aria-label="Экосистема KiberБАЗА">
+          <a
+            class="eco-link"
+            href="https://kiberbaza.github.io/main/"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Перейти в базу знаний КиберБАЗА"
+          >
+            <img class="eco-link-logo" src="assets/eco-kb.png" alt="" width="18" height="18">
+            <span>База знаний</span>
+            <svg class="icon eco-ext-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+              <polyline points="15 3 21 3 21 9"></polyline>
+              <line x1="10" y1="14" x2="21" y2="3"></line>
+            </svg>
+          </a>
+          <a
+            class="eco-link"
+            href="https://kiberbaza.github.io/doctor/"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Открыть KiberБАЗА | Доктор (диагностика классов)"
+          >
+            <img class="eco-link-logo" src="assets/eco-doctor.png" alt="" width="18" height="18">
+            <span>Доктор</span>
+            <svg class="icon eco-ext-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+              <polyline points="15 3 21 3 21 9"></polyline>
+              <line x1="10" y1="14" x2="21" y2="3"></line>
+            </svg>
+          </a>
+        </nav>
       </div>
 
       <nav class="mode-switcher segmented" role="tablist" aria-label="Режим отчёта">
