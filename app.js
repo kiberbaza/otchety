@@ -1600,7 +1600,7 @@
       const draftText = (payload.manualSource && payload.previousText) || draft.compose({ ...payload, projectLink: '' }) || payload.previousText;
       if (draftText && draftText.length <= 2400) {
         const editAction = payload.length === 'short' ? 'shorten' :
-          payload.action === 'regenerate' ? 'rephrase' : 'more_natural';
+          payload.action === 'regenerate' ? 'rephrase' : 'fix_errors';
         return { ...payload, action: 'edit', reportAction: payload.action, draftText, editAction };
       }
     }

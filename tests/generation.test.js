@@ -238,3 +238,14 @@ test('a truncated student reply cannot be displayed as complete', async t => {
   assert.match(r.text,/Мира хорошо рисует\./);
   assert.equal(fetch.mock.callCount(),1);
 });
+
+test('liking a module and showing a diploma do not imply speech or initiative', () => {
+  const d = input({mode:'student',tone:'warm',length:'detailed',detail:'Хорошо делает презентации. Понравился Python. Осенью показала диплом.'});
+  const base = draft.compose(d);
+  assert.equal(draft.suspect(base,d),false);
+  for (const claim of ['Она сама про это сказала.', 'Это заметно по её последним работам.',
+    'Без напоминания.', 'Принесла его сама.', 'Радуюсь за неё.']) {
+    assert.equal(draft.suspect(base + ' ' + claim,d),true,claim);
+    assert.equal(draft.suspect(base + ' ' + claim,{...d,detail:d.detail + ' ' + claim}),false,claim);
+  }
+});
