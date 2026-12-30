@@ -147,3 +147,94 @@ test('legacy compact length does not override the requested length on the update
   assert.equal(request.length,'standard');
   assert.match(handler.buildSystemPrompt(request),/Фактов мало/);
 });
+
+test('student notes stay personal and preserve the original episode', () => {
+  const data = input({mode:'student', length:'detailed', tone:'warm',
+    detail:'Легко делает презентации.\nПонравился Python.\nОсенью показала мне диплом.'});
+  const prompt = handler.buildSystemPrompt(data);
+  assert.doesNotMatch(prompt, /объясни техническую часть/);
+  const local = draft.compose(data);
+  assert.match(local,/Ей понравился Python\.\n\nПомню, осенью показала мне диплом\./);
+  assert.equal(draft.suspect(local, data),false);
+  for (const extra of ['Python - это язык программирования.', 'С гордостью достала диплом.',
+    'Это говорит о том, что она готова к сложным проектам.']) {
+    assert.equal(draft.suspect(local + ' ' + extra, data),true);
+  }
+  assert.equal(draft.suspect('Ей понравился Python.', data), true);
+  assert.equal(draft.formatStudent('Добрый день! Мира показала диплом', data),'Здравствуйте!\n\nМира показала диплом.');
+  assert.equal(draft.formatStudent('Здравствуйте! Мира рисует', {...data,greeting:'none'}),'Мира рисует.');
+  assert.equal(draft.formatStudent('рисует', {...data, action:'edit_selection'}),'рисует');
+});
+
+test('regeneration uses the notes, with explicit manual or history text preserved', () => {
+  const body = {mode:'student',action:'edit',reportAction:'regenerate',
+    previousText:'История из другой версии.',detail:'Мира рисует.',draftText:'Старый текст.'};
+  const data = input(body);
+  assert.equal(data.action,'regenerate');
+  assert.doesNotMatch(handler.buildUserPrompt(data), /История|Старый текст/);
+  assert.match(handler.buildUserPrompt(input({...body,manualSource:true})),/История/);
+  assert.match(handler.buildUserPrompt(input({...body,detail:''})),/История/);
+});
+
+test('GigaChat 4 retries a fast HTTP 503 once and formats the result as a student report', async t => {
+  isolate(t);
+  process.env.CLOUDRU_API_KEY = 'test';
+  t.mock.timers.enable({ apis:['setTimeout','Date'] });
+  fetch.mock.mockImplementationOnce(async () => ({ok:false,status:503}));
+  fetch.mock.mockImplementation(async () => answer('Мире понравился Python'));
+  const task = generate({studentName:'Мира',gender:'female',mode:'student',length:'detailed',tone:'warm',
+    action:'edit',reportAction:'generate',editAction:'more_natural',detail:'Понравился Python.',draftText:'Ей понравился Python.'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fetch.mock.callCount(),1);
+  t.mock.timers.tick(1500);
+  const r = await task;
+  assert.equal(fetch.mock.callCount(),2);
+  assert.equal(r.text,'Здравствуйте!\n\nМире понравился Python.');
+  assert.equal(r.isFallback,false);
+  const req = JSON.parse(fetch.mock.calls[1].arguments[1].body);
+  assert.match(req.model,/GigaChat-4/);
+  assert.equal(req.chat_template_kwargs.reasoning,false);
+  assert.equal(req.temperature,0.35);
+  assert.match(req.messages[0].content,/Не давай определений/);
+  assert.ok(req.max_tokens >= 1100);
+});
+
+test('no retries for access errors or long cooldowns, no provider body in response',async t => {
+  isolate(t);
+  process.env.CLOUDRU_API_KEY = 'test';
+  for (const [status,reason] of [[401,'access_denied'],[429,'rate_limited'],[400,'configuration']]) {
+    fetch.mock.mockImplementationOnce(async () => ({ok:false,status,headers:{get:()=> '30'},text:async()=> 'PRIVATE'}));
+    const r = await generate(input({detail:'Рисует.'}));
+    assert.equal(r.retryHandled,true);
+    assert.equal(r.fallbackReason,reason);
+    assert.doesNotMatch(JSON.stringify(r),/PRIVATE/);
+  }
+  assert.equal(fetch.mock.callCount(),3);
+});
+
+test('a second fast failure terminates the chain, no repeated client retry',async t => {
+  isolate(t);
+  process.env.CLOUDRU_API_KEY = 'test';
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  fetch.mock.mockImplementation(async () => ({ok:false,status:429,headers:{get:()=> '2'}}));
+  const task = generate(input({detail:'Рисует.'}));
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(1999);
+  assert.equal(fetch.mock.callCount(),1);
+  t.mock.timers.tick(1);
+  const r = await task;
+  assert.equal(r.fallbackReason,'rate_limited');
+  assert.equal(r.retryHandled,true);
+  assert.equal(fetch.mock.callCount(),2);
+});
+
+test('a truncated student reply cannot be displayed as complete', async t => {
+  isolate(t);
+  process.env.CLOUDRU_API_KEY = 'test';
+  fetch.mock.mockImplementation(async () => answer('Мира почти', 'length'));
+  const r = await generate(input({mode:'student', detail:'Хорошо рисует.'}));
+  assert.equal(r.isFallback,true);
+  assert.equal(r.fallbackReason,'truncated');
+  assert.match(r.text,/Мира хорошо рисует\./);
+  assert.equal(fetch.mock.callCount(),1);
+});

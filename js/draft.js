@@ -58,6 +58,30 @@
     return 'За занятие начислено ' + value + ' киберон' + ending + '.';
   }
 
+  function studentNotes(input, name) {
+    const points = input.detail.trim().split(/\n+|(?<=[.!?…])\s+(?=[А-ЯЁA-Z])/u)
+      .map(line => line.replace(/^\s*[-•]\s+/, '').trim()).filter(Boolean);
+    const lines = [];
+    const female = input.gender === 'female';
+    const verbs = /^(?:любит|обожает|старается|сама?|помог(?:ла)?|придумала?|создала?|наш[её]л|нашла|сделала?|показала?|собрала?|закончила?|нарисовала?|занимается|научил(?:ся|ась)|впервые|стала?|помогает|зада[её]т|делает|умеет|рисует|разбирается|выполняет)(?=\s|[.!?]|$)/i;
+    points.forEach((point, index) => {
+      let line = point;
+      if (/^(?:очень |особенно )?(?:понравил(?:ся|ась|ось|ись)|нравится|нравятся)\s/i.test(line)) {
+        line = (female ? 'Ей' : 'Ему') + ' ' + lower(line);
+      } else if (index === 0 && name && verbs.test(line.replace(/^(?:хорошо|здорово|классно|легко|отлично|круто)\s+/i, ''))) {
+        line = name + ' ' + lower(line);
+      }
+      const memory = /^(?:летом|зимой|осенью|весной|однажды|помню|как-то|в прошлом|недавно|на прошлой)\s/i.test(line);
+      if (memory && /(?:встретил[аи]?|показал[аи]?|рассказал[аи]?|прин[её]с|принесла)\s/i.test(line) &&
+          input.tone === 'warm' && !/^помню/i.test(line)) {
+        line = 'Помню, ' + lower(line);
+      }
+      if (!lines.length || memory || index % 2 === 0 || lines.at(-1).length > 160) lines.push(sentence(line));
+      else lines[lines.length - 1] += ' ' + sentence(line);
+    });
+    return lines.join('\n\n');
+  }
+
   function compose(input) {
     const group = input.mode === 'group';
     const name = group ? '' : upper(input.studentName || '');
@@ -106,7 +130,9 @@
       if (input.tools && !includes(input.tools) && !topic.includes(input.tools)) lines.push(sentence('В работе использовали ' + input.tools));
     }
 
-    if (detail) {
+    if (input.mode === 'student' && detail) {
+      lines.push(studentNotes(input, name));
+    } else if (detail) {
       const needsName = name && !includes(name) &&
         /^(сам[а]?|помог(?:ла)?|придумал[а]?|наш[её]л|нашла|сделал[а]?|показал[а]?|закончил[а]?|научил(?:ся|ась)|впервые|долго|сначала|стал[а]?|сегодня впервые)\s/i.test(detail);
       let observation = needsName ? name + ' ' + lower(detail) : detail;
@@ -121,11 +147,13 @@
     }
     const unique = [...new Set(tags.map(t => adaptTagGender(t, female)))].filter(t => !includes(t));
     const clauses = unique.slice(0, input.length === 'short' ? 2 : 5).map((tag, index) => {
+      if (input.mode === 'student' && (/^(ему|ей|он|она|у него|у неё|у нее)\s/i.test(tag) ||
+          (name && tag.toLowerCase().startsWith(name.toLowerCase() + ' ')))) return sentence(tag);
       if (group || !name || /^(иногда сложно|требуется больше|хороший рабочий)/i.test(tag)) return sentence(tag);
       const who = index === 0 ? name : female ? 'Она' : 'Он';
       return sentence(who + ' ' + lower(tag));
     });
-    if (clauses.length === 2 && !group && name && !input.nuanceTags.length &&
+    if (clauses.length === 2 && clauses[0].startsWith(name + ' ') && !group && name && !input.nuanceTags.length &&
         clauses[1].startsWith(female ? 'Она ' : 'Он ')) {
       const second = clauses[1].slice(female ? 4 : 3);
       lines.push(clauses[0].replace(/[.]$/, '') + ' и ' + second);
@@ -139,14 +167,48 @@
     return lines.filter(Boolean).join('\n\n');
   }
 
+  // The editing endpoint can remove salutations and sentence endings.
+  // Never apply paragraph formatting to manual edits or selected fragments.
+  function formatStudent(text, input) {
+    if (input.mode !== 'student' || !['generate', 'regenerate'].includes(input.action)) return text;
+    let intro = greeting(input);
+    if (input.emojiMode === 'none') intro = intro.replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '').trim();
+    let body = text.trim();
+    if (input.greeting === 'custom' && intro && body.startsWith(intro)) body = body.slice(intro.length).trim();
+    else body = body.replace(/^(?:здравствуйте|добрый день|доброе утро|добрый вечер)(?!\p{L})[!.,]?\s*/iu, '');
+    const emoji = body.match(/^(?:\p{Extended_Pictographic}\uFE0F?)+/u)?.[0] || '';
+    if (emoji) body = body.slice(emoji.length).trim();
+    const hello = intro && emoji && input.emojiMode !== 'none' && !intro.includes(emoji) ? intro + ' ' + emoji : intro;
+    const lines = body.split(/\n+/).map(line => line.trim()).filter(Boolean);
+    if (!lines.length) return '';
+    return [hello, ...lines.map(sentence)].filter(Boolean).join('\n\n');
+  }
+
   // Check only clear, common mismatches. Other wording stays the tutor's choice.
   function suspect(text, input) {
     if (!text || /<think>|:::writing|<user_data>|<draft_text>/i.test(text)) return true;
     if (input.action === 'edit' || input.action === 'edit_selection') return false;
     const group = input.mode === 'group';
     const source = [input.detail, input.topic, input.module, input.projectName, input.tools, input.customGreeting,
-      input.action === 'regenerate' ? input.previousText : '',
+      input.action === 'regenerate' && (input.usePreviousFacts || input.manualSource) ? input.previousText : '',
       ...(group ? input.groupTags : [...input.positiveTags, ...input.nuanceTags])].join(' ');
+    if (input.mode === 'student') {
+      const content = text.replace(/https?:\/\/\S+/gi, '');
+      const material = source.trim();
+      // A handful of facts should not turn into a tutorial or a fictional scene.
+      if (material && content.length > Math.max(310, material.length * 1.9 + 110)) return true;
+      for (const pattern of [
+        /(?:это|представляет собой)\s+(?:язык|среда|платформа|редактор)|язык программирования, (?:на котором|который)/i,
+        /превраща\p{L}* в живые|ожива\p{L}* на экране|(?:не просто|не только) .{1,100},? (?:а|но) /iu,
+        /не дожидаясь|сам достал|сам развернул|глаза (?:загорелись|горели)|с гордостью|куда посмотрит/i,
+        /(?:прин[её]с|принесла).{1,55}в разговор|это говорит о том|за этим стоит/i,
+        /самостоятельно (?:разобрал|решил|сделал)|без (?:чьей-либо )?помощи/i
+      ]) {
+        if (pattern.test(content) && !pattern.test(source)) return true;
+      }
+      const anchors = source.replace(/https?:\/\/\S+/gi, '').match(/(?:python|scratch|roblox|unity|figma|blender|диплом|грамот(?!н)|презентаци|сертификат|олимпиад|макет|комикс)/ig) || [];
+      if (input.length !== 'short' && anchors.some(word => !content.toLowerCase().includes(word.toLowerCase()))) return true;
+    }
     const tests = [
       [/без (?:единой )?подсказки|без подсказок|не ждал[аи]? подсказ|без моей помощи|не переспрашивал|без долгих объяснений/i, /подсказ|самостоятельно|без .*помощ|переспрашивал|объясн/i],
       [/держал(?:ся|ась) уверенно|уверенно (?:выступ|держ|дов[её]л)|с уверенностью/i, /уверен/i],
@@ -162,5 +224,5 @@
     return false;
   }
 
-  return { compose, sparse, adaptTagGender, greeting, reward, suspect };
+  return { compose, sparse, adaptTagGender, greeting, reward, suspect, formatStudent };
 });

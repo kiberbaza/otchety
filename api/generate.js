@@ -9,7 +9,7 @@ const {
 const { buildFallbackReport, buildLocalStyleProfile } = require('./_lib/fallback.js');
 const { callGigaChat, CHAT_URL_PRIMARY } = require('./_lib/gigachat.js');
 
-const { sparse, reward, suspect } = require('../js/draft.js');
+const { sparse, reward, suspect, formatStudent } = require('../js/draft.js');
 
 const REQUEST_TIMEOUT_MS = 12000;
 
@@ -105,7 +105,11 @@ function normalizeStyleProfile(raw) {
 
 function normalizePayload(body) {
   const src = body && typeof body === 'object' ? body : {};
-  let action = src.action;
+  // During a rolling upgrade the browser can ask v3 to polish an assembled
+  // student draft. On v4 use the original notes and the dedicated student prompt.
+  const studentDraft = src.mode === 'student' && src.action === 'edit' &&
+    ['generate', 'regenerate'].includes(src.reportAction);
+  let action = studentDraft ? src.reportAction : src.action;
   if (action === 'improve') {
     action = 'edit';
   }
@@ -183,6 +187,9 @@ function normalizePayload(body) {
     detail: cleanString(src.detail, 1800),
     draftText: cleanString(src.draftText, 2400),
     previousText: cleanString(src.previousText, 2400),
+    usePreviousFacts: action === 'regenerate' && (src.manualSource === true ||
+      (!cleanString(src.detail, 1800) && !src.positiveTags?.length && !src.nuanceTags?.length &&
+       !src.groupTags?.length && !src.topic && !src.projectName)),
     selectionBefore: cleanString(src.selectionBefore, 1400),
     selectionText: cleanString(src.selectionText, 1000),
     selectionAfter: cleanString(src.selectionAfter, 1400),
@@ -216,6 +223,9 @@ function getSamplingConfig(input) {
   if (input.action === 'edit' && ['expand', 'warmer'].includes(input.editAction)) {
     return { temperature: 0.65, topP: 0.9, maxTokens: 1200 };
   }
+  if (input.mode === 'student' && ['generate', 'regenerate'].includes(input.action)) {
+    return { temperature: input.action === 'generate' ? 0.35 : 0.48, topP: 0.9, maxTokens: tokensByLength };
+  }
   if (input.action === 'regenerate' || (input.action === 'edit' && input.editAction === 'rephrase')) {
     return { temperature: 0.62, topP: 0.9, maxTokens: tokensByLength };
   }
@@ -237,7 +247,7 @@ function buildProviderChain() {
       apiKey: cloudRuKey,
       timeoutMs: 18000,
       // Allow room for internal tokens, never start a second paid copy.
-      minMaxTokens: 900,
+      minMaxTokens: 1600,
       extraBody: {
         chat_template_kwargs: {
           reasoning: false
@@ -436,7 +446,46 @@ function extractGeminiUsage(data) {
   };
 }
 
+function httpError(response) {
+  const err = new Error('Provider request failed');
+  err.status = response.status;
+  // Discard the body without logging provider messages or holding the connection.
+  response.body?.cancel?.().catch(() => {});
+  const header = response.headers?.get?.('retry-after');
+  if (header) {
+    const ms = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+    if (Number.isFinite(ms)) err.retryAfter = Math.max(0, ms);
+  }
+  return err;
+}
+
+function reasonFor(error) {
+  if (error.status === 401 || error.status === 403) return 'access_denied';
+  if (error.status === 429) return 'rate_limited';
+  if (error.name === 'AbortError') return 'timeout';
+  if (error.message === 'Generation deadline reached') return 'timeout';
+  if (error.message === 'Truncated response') return 'truncated';
+  if (error.status === 400 || error.status === 404) return 'configuration';
+  return 'providers_unavailable';
+}
+
 async function callProvider(provider, systemPrompt, userPrompt, sampling, deadline, hasAlternative) {
+  const started = Date.now();
+  try {
+    return await attempt(provider, systemPrompt, userPrompt, sampling, deadline, hasAlternative);
+  } catch (error) {
+    // At most one sequential retry after a transient rejection. Never duplicate
+    // a slow/in-flight generation, or retry a key/configuration problem.
+    const transient = [408, 429, 500, 502, 503, 504].includes(error.status);
+    const delay = Math.max(error.retryAfter || 0, 1000 + Math.floor(Math.random() * 450));
+    if (hasAlternative || !transient || Date.now() - started > 3000 ||
+        delay > 3500 || deadline - Date.now() - delay < 4500) throw error;
+    await new Promise(resolve => setTimeout(resolve, delay));
+    return attempt(provider, systemPrompt, userPrompt, sampling, deadline, false);
+  }
+}
+
+async function attempt(provider, systemPrompt, userPrompt, sampling, deadline, hasAlternative) {
   // A single deadline covers the entire chain, including OAuth, body reads and retries.
   const remaining = deadline - Date.now();
   if (remaining < 700) throw new Error('Generation deadline reached');
@@ -478,7 +527,7 @@ async function callProvider(provider, systemPrompt, userPrompt, sampling, deadli
       });
 
       if (!response.ok) {
-        throw new Error(`Provider ${provider.id} returned ${response.status}`);
+        throw httpError(response);
       }
 
       const data = await response.json();
@@ -522,7 +571,7 @@ async function callProvider(provider, systemPrompt, userPrompt, sampling, deadli
     });
 
     if (!response.ok) {
-      throw new Error('Provider HTTP ' + response.status);
+      throw httpError(response);
     }
 
     const data = await response.json();
@@ -543,7 +592,7 @@ async function callProvider(provider, systemPrompt, userPrompt, sampling, deadli
 
 // The model need not reproduce a URL or inflect a currency count from memory.
 function finalizeReport(rawText, input) {
-  let text = sanitizeReportText(rawText, input.emojiMode);
+  let text = formatStudent(sanitizeReportText(rawText, input.emojiMode), input);
   if (suspect(text, input)) return '';
   if (input.action === 'edit' || input.action === 'edit_selection') return text;
   if (input.kiberons && !/киберон/i.test(text)) text += '\n\n' + reward(input.kiberons);
@@ -671,6 +720,7 @@ async function handler(req, res) {
     return;
   }
 
+  let failure = 'providers_unavailable';
   const systemPrompt = buildSystemPrompt(input);
   const userPrompt = buildUserPrompt(input);
 
@@ -697,7 +747,9 @@ async function handler(req, res) {
       });
       return;
     } catch (err) {
-      console.warn(`[generate] provider ${provider.id} failed:`, err?.name || 'error');
+      failure = reasonFor(err);
+      // Log diagnostic categories only. No prompts, provider body or headers.
+      console.warn('[generate]', provider.id, failure, err.status || err.name, Date.now() - startedAt);
     }
   }
 
@@ -705,7 +757,8 @@ async function handler(req, res) {
     text: buildFallbackReport(input, sanitizeReportText),
     provider: 'local-fallback',
     isFallback: true,
-    fallbackReason: 'providers_unavailable',
+    fallbackReason: failure,
+    retryHandled: true,
     latencyMs: Date.now() - startedAt
   });
 }
