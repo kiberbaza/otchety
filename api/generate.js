@@ -9,9 +9,13 @@ const {
 const { buildFallbackReport, buildLocalStyleProfile } = require('./_lib/fallback.js');
 const { callGigaChat, CHAT_URL_PRIMARY } = require('./_lib/gigachat.js');
 
-const { sparse, reward, suspect, formatStudent } = require('../js/draft.js');
+const { reward, suspect, formatStudent, losesDetail } = require('../js/draft.js');
 
 const REQUEST_TIMEOUT_MS = 12000;
+// Leave 8s of the deployed 45s limit for cold start and returning the response.
+// All attempts (including a retry or a second provider) share this deadline.
+const REPORT_BUDGET_MS = 37000;
+const STYLE_BUDGET_MS = 18500;
 
 function sanitizeReportText(text, emojiMode) {
   if (typeof text !== 'string') {
@@ -105,8 +109,7 @@ function normalizeStyleProfile(raw) {
 
 function normalizePayload(body) {
   const src = body && typeof body === 'object' ? body : {};
-  // During a rolling upgrade the browser can ask v3 to polish an assembled
-  // student draft. On v4 use the original notes and the dedicated student prompt.
+  // Cached clients send a student draft as an edit. Restore the original action.
   const studentDraft = src.mode === 'student' && src.action === 'edit' &&
     ['generate', 'regenerate'].includes(src.reportAction);
   let action = studentDraft ? src.reportAction : src.action;
@@ -206,7 +209,7 @@ function normalizePayload(body) {
 
 function getSamplingConfig(input) {
   const tokensByLength =
-    input.length === 'detailed' ? 1100 : input.length === 'short' || sparse(input) ? 360 : 680;
+    input.length === 'detailed' ? 1500 : input.length === 'short' ? 420 : 900;
 
   if (input.action === 'analyze_style') {
     return { temperature: 0.35, topP: 0.9, maxTokens: 900 };
@@ -245,8 +248,8 @@ function buildProviderChain() {
       url: 'https://foundation-models.api.cloud.ru/v1/chat/completions',
       model: cloudRuModel,
       apiKey: cloudRuKey,
-      timeoutMs: 18000,
-      // Allow room for internal tokens, never start a second paid copy.
+      timeoutMs: REPORT_BUDGET_MS,
+      // Keep space for internal tokens. The prompt controls visible length.
       minMaxTokens: 1600,
       extraBody: {
         chat_template_kwargs: {
@@ -659,8 +662,7 @@ async function handler(req, res) {
   const input = normalizePayload(body);
   const providers = buildProviderChain();
   const sampling = getSamplingConfig(input);
-  const longTask = input.action === 'analyze_style' || input.length === 'detailed' || input.action === 'edit';
-  const deadline = startedAt + (longTask ? 18500 : 13500);
+  const deadline = startedAt + (input.action === 'analyze_style' ? STYLE_BUDGET_MS : REPORT_BUDGET_MS);
 
   if (input.action === 'analyze_style') {
     if (!input.styleSamples) {
@@ -729,10 +731,11 @@ async function handler(req, res) {
     try {
       const result = await callProvider(provider, systemPrompt, userPrompt, sampling, deadline, provider !== providers.at(-1));
       const cleanText = finalizeReport(result.rawText, input);
-      if (!cleanText) {
+      const incomplete = cleanText && losesDetail(cleanText, input);
+      if (!cleanText || incomplete) {
         res.status(200).json({
           text: buildFallbackReport(input, sanitizeReportText),
-          provider: 'local-fallback', isFallback: true, fallbackReason: 'quality',
+          provider: 'local-fallback', isFallback: true, fallbackReason: incomplete ? 'incomplete' : 'quality',
           latencyMs: Date.now() - startedAt
         });
         return;

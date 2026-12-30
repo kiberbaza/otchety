@@ -91,12 +91,12 @@ test('timeout across providers is bounded, no second copy of the same request', 
   }));
   const task = generate(input({detail:'Нарисовала фон.'}));
   await new Promise(resolve => setImmediate(resolve));
-  t.mock.timers.tick(9400);
+  t.mock.timers.tick(32900);
   await new Promise(resolve => setImmediate(resolve));
   t.mock.timers.tick(4100);
   const r = await task;
   assert.equal(r.isFallback,true);
-  assert.equal(r.latencyMs,13500);
+  assert.equal(r.latencyMs,37000);
   assert.equal(fetch.mock.callCount(),2);
 });
 
@@ -248,4 +248,75 @@ test('liking a module and showing a diploma do not imply speech or initiative', 
     assert.equal(draft.suspect(base + ' ' + claim,d),true,claim);
     assert.equal(draft.suspect(base + ' ' + claim,{...d,detail:d.detail + ' ' + claim}),false,claim);
   }
+});
+
+test('selected length survives sparse notes, multiple observations and regeneration', () => {
+  for (const mode of ['student','lesson','module','group']) {
+    for (const [length, target] of [['short',/Два-три предложения/],['standard',/четырёх до шести/],['detailed',/семи до десяти/]]) {
+      for (const action of ['generate','regenerate']) {
+        const d = input({mode,length,action,detail:'Рисует планеты.'});
+        const prompt = handler.buildSystemPrompt(d);
+        assert.match(prompt,target);
+        assert.doesNotMatch(prompt,/На этом закончи|достаточно поправить|предложениями после приветствия/);
+      }
+    }
+  }
+  assert.equal(draft.sparse(input({detail:'Рисует. Поёт. Танцует.'})),false);
+});
+
+test('delayed GigaChat 4 response at 30s is accepted once across all lengths', async t => {
+  isolate(t);
+  process.env.CLOUDRU_API_KEY = 'test';
+  t.mock.timers.enable({ apis:['setTimeout','Date'] });
+  const result = 'Мира сама нарисовала фон для игры.';
+  fetch.mock.mockImplementation((url, opts) => new Promise((resolve,reject) => {
+    opts.signal.addEventListener('abort', () => reject(opts.signal.reason));
+    setTimeout(() => resolve(answer(result)),30000);
+  }));
+  for (const length of ['short','standard','detailed']) {
+    const task = generate(input({length, detail:result}));
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(30000);
+    const r = await task;
+    assert.equal(r.isFallback,false);
+    assert.equal(r.latencyMs,30000);
+    assert.equal(r.text,result);
+  }
+  assert.equal(fetch.mock.callCount(),3);
+});
+
+test('single Cloud.ru call cannot overrun the function budget', async t => {
+  isolate(t);
+  process.env.CLOUDRU_API_KEY = 'test';
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  fetch.mock.mockImplementation((url,opts) => new Promise((resolve,reject) => {
+    opts.signal.addEventListener('abort', () => reject(opts.signal.reason));
+  }));
+  const task = generate(input({length:'detailed',detail:'Рисует.'}));
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(37000);
+  const r = await task;
+  assert.equal(r.fallbackReason,'timeout');
+  assert.equal(r.latencyMs,37000);
+  assert.equal(fetch.mock.callCount(),1);
+});
+
+test('allow a fuller student report and preserve notes if the model drops most of them', async t => {
+  isolate(t);
+  process.env.CLOUDRU_API_KEY = 'test';
+  const d = input({mode:'student', length:'detailed',
+    detail:'Нарисовала планеты. Сделала игру с вопросами о космосе. При первом запуске правильный ответ не засчитывался. Проверила условие и исправила ошибку.'});
+  const full = 'Сначала Мира нарисовала планеты. А затем сделала игру с вопросами о космосе.\n\n' +
+    'Когда Мира запустила игру в первый раз, оказалось, что один из ответов не засчитывается. Ответ был правильным, но игра его не принимала.\n\n' +
+    'Мира вернулась к условию, по которому проверяется ответ. Там и нашлась ошибка. Мира её исправила.';
+  assert.equal(draft.suspect(full,d),false);
+  assert.equal(draft.losesDetail(full,d),false);
+  fetch.mock.mockImplementation(async()=>answer('Мира сделала игру.'));
+  const r = await generate(d);
+  assert.equal(r.fallbackReason,'incomplete');
+  assert.match(r.text,/исправила ошибку/);
+  assert.equal(draft.losesDetail('Мира сделала игру.',{...d,length:'short'}),false);
+  assert.equal(draft.losesDetail('игру',{...d,action:'edit_selection'}),false);
+  assert.equal(draft.losesDetail('Здравствуйте!\n\n👾',d),true);
+  assert.equal(draft.losesDetail('Мира рисует.',input({detail:'Рисует.'})),false);
 });

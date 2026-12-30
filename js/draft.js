@@ -48,7 +48,11 @@
   function sparse(input) {
     const count = input.mode === 'group' ? input.groupTags.length :
       input.positiveTags.length + input.nuanceTags.length;
-    return count < 2 && [input.topic, input.detail, input.tools, input.projectName].join(' ').trim().length < 115;
+    const notes = [input.topic, input.detail, input.tools, input.projectName, input.module,
+      input.action === 'regenerate' && (input.usePreviousFacts || input.manualSource) ? input.previousText : '']
+      .filter(Boolean).join('\n');
+    const parts = notes.split(/[.!?;\n]+/).filter(part => part.trim());
+    return count + parts.length < 3 && notes.length < 115;
   }
 
   function reward(value) {
@@ -146,7 +150,8 @@
       lines.push(sentence(observation));
     }
     const unique = [...new Set(tags.map(t => adaptTagGender(t, female)))].filter(t => !includes(t));
-    const clauses = unique.slice(0, input.length === 'short' ? 2 : 5).map((tag, index) => {
+    const selected = input.length === 'detailed' ? unique : unique.slice(0, input.length === 'short' ? 2 : 5);
+    const clauses = selected.map((tag, index) => {
       if (input.mode === 'student' && (/^(ему|ей|он|она|у него|у неё|у нее)\s/i.test(tag) ||
           (name && tag.toLowerCase().startsWith(name.toLowerCase() + ' ')))) return sentence(tag);
       if (group || !name || /^(иногда сложно|требуется больше|хороший рабочий)/i.test(tag)) return sentence(tag);
@@ -157,7 +162,10 @@
         clauses[1].startsWith(female ? 'Она ' : 'Он ')) {
       const second = clauses[1].slice(female ? 4 : 3);
       lines.push(clauses[0].replace(/[.]$/, '') + ' и ' + second);
-    } else if (clauses.length) lines.push(clauses.join(' '));
+    } else if (clauses.length) {
+      const size = input.length === 'detailed' ? 2 : clauses.length;
+      for (let i = 0; i < clauses.length; i += size) lines.push(clauses.slice(i, i + size).join(' '));
+    }
     if (!lines.some(Boolean)) return '';
     if (intro && !lines.find(Boolean).startsWith(intro) && !/^(?:добрый (?:день|вечер)|здравствуйте|доброе утро|уважаемые родители)/i.test(lines.find(Boolean))) {
       lines.unshift(intro + (input.emojiMode === 'moderate' && input.tone === 'warm' && input.greeting !== 'custom' ? ' 😊' : ''));
@@ -184,6 +192,22 @@
     return [hello, ...lines.map(sentence)].filter(Boolean).join('\n\n');
   }
 
+  // Compare substantive words, ignoring salutations, links and emoji.
+  // Very compressed summaries can otherwise replace a much richer draft.
+  function losesDetail(text, input) {
+    if (!['generate', 'regenerate'].includes(input.action)) return false;
+    const words = value => (value.replace(/https?:\/\/\S+/gi, '').match(/[\p{L}\d]+/gu) || []).length;
+    const tags = input.mode === 'group' ? input.groupTags : [...input.positiveTags, ...input.nuanceTags];
+    const notes = [input.topic, input.detail, input.projectName, input.tools, ...tags].join(' ');
+    const sourceWords = Math.max(words(notes), (input.usePreviousFacts || input.manualSource) ? words(input.previousText || '') : 0);
+    const intro = greeting(input);
+    const count = words(intro && text.startsWith(intro) ? text.slice(intro.length) : text);
+    if (!count) return true;
+    if (input.length === 'short' || sourceWords < 14) return false;
+    return input.length === 'detailed' ? count < Math.min(42, sourceWords * 0.7)
+      : count < Math.min(22, sourceWords * 0.4);
+  }
+
   // Check only clear, common mismatches. Other wording stays the tutor's choice.
   function suspect(text, input) {
     if (!text || /<think>|:::writing|<user_data>|<draft_text>/i.test(text)) return true;
@@ -195,8 +219,10 @@
     if (input.mode === 'student') {
       const content = text.replace(/https?:\/\/\S+/gi, '');
       const material = source.trim();
-      // A handful of facts should not turn into a tutorial or a fictional scene.
-      if (material && content.length > Math.max(310, material.length * 1.9 + 110)) return true;
+      // Allow space for a narrative in detailed reports. Unsupported claims
+      // are checked below regardless of the requested length.
+      const ceiling = { short: 360, standard: 720, detailed: 1400 }[input.length] || 720;
+      if (material && content.length > Math.max(ceiling, material.length * 2.5 + 160)) return true;
       for (const pattern of [
         /(?:это|представляет собой)\s+(?:язык|среда|платформа|редактор)|язык программирования, (?:на котором|который)/i,
         /превраща\p{L}* в живые|ожива\p{L}* на экране|(?:не просто|не только) .{1,100},? (?:а|но) /iu,
@@ -230,9 +256,8 @@
     if (times.some(time => !source.includes(time))) return true;
     const stated = text.match(/(\d+)\s*киберон/i);
     if (stated && stated[1] !== String(input.kiberons) && !source.includes(stated[0])) return true;
-    if (input.action === 'generate' && sparse(input) && text.length > 560 && !group && input.length !== 'detailed') return true;
     return false;
   }
 
-  return { compose, sparse, adaptTagGender, greeting, reward, suspect, formatStudent };
+  return { compose, sparse, adaptTagGender, greeting, reward, suspect, formatStudent, losesDetail };
 });

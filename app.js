@@ -834,6 +834,8 @@
 
   function setLength(nextLength, persist) {
     state.length = nextLength;
+    const target = { short: '2–3 предложения', standard: '4–6 предложений', detailed: '7–10 предложений' };
+    document.getElementById('lengthLabel').textContent = 'Длина · примерно ' + target[nextLength];
     els.lengthButtons.forEach((btn) => {
       const active = btn.dataset.length === nextLength;
       btn.classList.toggle('is-active', active);
@@ -1268,6 +1270,7 @@
     if (state.isGenerating || idx < 0 || idx >= state.versions.length) return;
     clearTimeout(state.manualCheckpointTimer);
     state.versionIndex = idx;
+    showPreviewNotice('', false);
     const entry = state.versions[idx];
     els.reportOutput.value = entry.text;
     state.hasManualEdits = Boolean(entry.isManual);
@@ -1592,25 +1595,10 @@
     setLoading(false);
   }
 
-  function requestBody(payload) {
-    if (!['generate', 'regenerate'].includes(payload.action)) return payload;
-    if (payload.mode === 'student') {
-      // v3 edits the tutor's notes without its old length target. v4 uses
-      // reportAction and the original fields, including all selected tags.
-      const draftText = (payload.manualSource && payload.previousText) || draft.compose({ ...payload, projectLink: '' }) || payload.previousText;
-      if (draftText && draftText.length <= 2400) {
-        const editAction = payload.length === 'short' ? 'shorten' :
-          payload.action === 'regenerate' ? 'rephrase' : 'fix_errors';
-        return { ...payload, action: 'edit', reportAction: payload.action, draftText, editAction };
-      }
-    }
-    return payload.length === 'standard' && draft.sparse(payload)
-      ? { ...payload, requestedLength: payload.length, length: 'short' } : payload;
-  }
-
   function failureMessage(reason) {
     const messages = {
       quality: 'Ответ ИИ не прошёл проверку по вашим записям.',
+      incomplete: 'ИИ слишком сильно сократил ваши записи.',
       no_keys: 'На сервере не настроен ключ ИИ.',
       access_denied: 'Сервис ИИ отклонил доступ. Администратору нужно проверить ключ и права.',
       configuration: 'Сервис ИИ отклонил запрос. Проверьте настройки модели.',
@@ -1622,39 +1610,36 @@
   }
 
   async function callGenerateApi(payload, signal) {
-    const body = JSON.stringify(requestBody(payload));
-    const send = async () => {
-      const response = await fetch(API_ENDPOINT, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal
-      });
-      if (!response.ok) throw new Error('HTTP ' + response.status);
-      const data = await response.json();
-      if (!data || (!data.isFallback && (typeof data.text !== 'string' || !data.text.trim()))) {
-        throw new Error('Пустой ответ сервера');
-      }
-      return data;
-    };
-    const data = await send();
-    // Only v3 needs the browser to retry a fast provider failure.
-    if (!signal.aborted && data.isFallback && !data.retryHandled &&
-        data.fallbackReason === 'providers_unavailable' && data.latencyMs < 2500) {
-      const caption = els.loadingState.querySelector('.loading-caption');
-      if (caption) caption.textContent = 'Сервис занят. Повторяем запрос…';
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          signal.removeEventListener('abort', stop);
-          resolve();
-        }, 1200 + Math.random() * 400);
-        function stop() {
-          clearTimeout(timer);
-          reject(signal.reason);
-        }
-        signal.addEventListener('abort', stop, { once: true });
-      });
-      signal.throwIfAborted();
-      return send();
+    const response = await fetch(API_ENDPOINT, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload), signal
+    });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const data = await response.json();
+    if (!data || (!data.isFallback && (typeof data.text !== 'string' || !data.text.trim()))) {
+      throw new Error('Пустой ответ сервера');
     }
     return data;
+  }
+
+  // A new draft stays available after an outage without overwriting manual work.
+  function offerDraft(message, preview, existingText, payload) {
+    showPreviewNotice(message + (existingText ? ' Предыдущая версия сохранена.' : ''), true);
+    if (!preview || preview === existingText) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'batch-inline-btn';
+    button.textContent = 'Открыть новый черновик';
+    button.addEventListener('click', () => {
+      if (state.isGenerating || existingText !== els.reportOutput.value.trim() ||
+          JSON.stringify(payload) !== JSON.stringify(buildPayload('generate'))) {
+        showPreviewNotice('Записи изменились. Соберите отчёт заново.', false);
+        return;
+      }
+      keepInstantDraft(preview);
+      showPreviewNotice('Открыт быстрый черновик. К прошлой версии можно вернуться стрелкой назад.', false);
+    });
+    els.previewNotice.append(' ', button);
   }
 
   async function runGeneration(action, extra) {
@@ -1710,8 +1695,14 @@
       els.loadingState.closest('.chat-canvas').scrollTop = 0;
       revealPreview();
     }
-    const longTask = payload.length === 'detailed' || action === 'edit' || payload.mode === 'student';
-    const timer = setTimeout(() => controller.abort(new Error('timeout')), longTask ? 24000 : 19000);
+    // Give the server its full generation budget, plus network and cold start.
+    const timer = setTimeout(() => controller.abort(new Error('timeout')), 46000);
+    const slow = setTimeout(() => {
+      if (state.abortController !== controller || controller.signal.aborted) return;
+      els.loadingState.querySelector('.loading-caption').textContent = preview
+        ? 'ИИ ещё пишет. Можно взять черновик или дождаться ответа.'
+        : 'ИИ ещё пишет. Исходный текст сохранён.';
+    }, 10000);
 
     try {
       const data = await callGenerateApi(payload, controller.signal);
@@ -1725,10 +1716,13 @@
       if (!data.isFallback && draft.suspect(sanitized, payload)) {
         data.isFallback = true;
         data.fallbackReason = 'quality';
+      } else if (!data.isFallback && draft.losesDetail(sanitized, payload)) {
+        data.isFallback = true;
+        data.fallbackReason = 'incomplete';
       }
       if (data.isFallback) {
         if (existingText || !preview) {
-          showPreviewNotice(failureMessage(data.fallbackReason) + ' Предыдущая версия сохранена.', true);
+          offerDraft(failureMessage(data.fallbackReason), preview, existingText, payload);
           return;
         }
         sanitized = preview;
@@ -1805,16 +1799,17 @@
       showSimilarityNotice(simMatch);
     } catch (err) {
       if (state.abortController !== controller) return;
-      if (err && err.name === 'AbortError') {
-        showToast('Генерация остановлена.');
-      } else if (preview && !existingText) {
+      const message = controller.signal.aborted || err?.message === 'HTTP 504'
+        ? failureMessage('timeout') : 'Не удалось получить ответ сервера.';
+      if (preview && !existingText) {
         keepInstantDraft(preview);
-        showPreviewNotice('Ответ ИИ не пришёл вовремя. Оставили черновик по вашим записям.', false);
+        showPreviewNotice(message + ' Оставили черновик по вашим записям.', false);
       } else {
-        showPreviewNotice('Нет ответа от ИИ. Текст сохранён, можно повторить попытку.', true);
+        offerDraft(message, preview, existingText, payload);
       }
     } finally {
       clearTimeout(timer);
+      clearTimeout(slow);
       if (state.abortController === controller) {
         state.abortController = null;
         setLoading(false);
@@ -2684,6 +2679,7 @@
 
     els.reportOutput.addEventListener('input', () => {
       state.hasManualEdits = true;
+      showPreviewNotice('', false);
       updateOutputState();
       saveDraftDebounced();
       if (state.manualCheckpointTimer) clearTimeout(state.manualCheckpointTimer);
